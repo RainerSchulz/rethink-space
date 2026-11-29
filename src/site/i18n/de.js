@@ -53,6 +53,8 @@ export const DE = {
   'habitat.panel.research.text': 'Wir arbeiten in Etappen: Konzeptstudie, Materialqualifizierung, Demonstrator, Missionsintegration. Jede Etappe liefert Ergebnisse, die auch für sich stehen.\n\nDie Wahl des Standorts nach Sonneneinstrahlung, Untergrund und Nähe zu Rohstoffen entscheidet die halbe Missionsrechnung – lange vor dem ersten Bauwerk.',
   'habitat.band.lunar-habitato': 'LUNAR HABITATO',
   'habitat.panel.lunar-habitato.text': 'LUNAR HABITATO',
+  'habitat.band.science-as-a-service-scaas': '**Science as a Service - SCaaS**',
+  'habitat.panel.science-as-a-service-scaas.text': '**CUSTOMIZED SPACE TECH RESEARCHING FOR THE INDUSTRY**\n\nWith "Science as a Service" (SCaas) we are building an international research platform.\n\nEvery research project strengthens our IP and validates our approach. \n\nOur partners validate themselves through researching orchestrated by us, but executed by high-caliber science collaborators from ESA, Fraunhofer FIT, and Beyond Bot AI.  \n\n**That makes "Science as a Service" a true win-win deal.**',
 
   // ── Founder’s Journal ─────────────────────────────────────────────
   'journal.meta.title':       'Founder’s Journal – RETHINK SPACE',
