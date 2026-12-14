@@ -62,13 +62,19 @@ async function loadKnowledge(): Promise<string> {
   return text;
 }
 
+// Steuerzeichen außer Zeilenumbruch/Tab und halbe Emoji-Paare. Postgres lehnt \u0000 ab — sonst scheiterte der
+// chat_log-Eintrag still, und die Antwort zählte nicht zum Tagesdeckel (Sicherheitsprüfung 14.12.2026).
+// deno-lint-ignore no-control-regex
+const clean = (s: string) => s.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+  .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
+
 /** Verlauf prüfen: abwechselnde Rollen, beginnt und endet mit user, Längen begrenzt. */
 function sanitize(input: unknown): Msg[] | null {
   if (!Array.isArray(input) || input.length === 0 || input.length > MAX_MESSAGES) return null;
   const out: Msg[] = [];
   for (const m of input) {
     if (!m || (m.role !== "user" && m.role !== "assistant") || typeof m.content !== "string") return null;
-    const content = m.content.trim().slice(0, MAX_CHARS);
+    const content = clean(m.content).trim().slice(0, MAX_CHARS);
     if (!content) return null;
     if (out.length && out[out.length - 1].role === m.role) return null;
     out.push({ role: m.role, content });
@@ -78,14 +84,65 @@ function sanitize(input: unknown): Msg[] | null {
 }
 
 /**
- * Adresse des Besuchers für die Ratenbegrenzung. cf-connecting-ip setzt Cloudflare selbst; eine vom Absender
- * mitgeschickte wird abgewiesen. x-forwarded-for kann jeder frei erfinden und damit die Begrenzung umgehen —
- * deshalb nur als Rückfall.
+ * Adresse des Besuchers für die Ratenbegrenzung. cf-connecting-ip und x-real-ip setzen Cloudflare bzw. das
+ * Supabase-Gateway selbst (Logs 14.12.2026); x-forwarded-for kann jeder frei erfinden und zählt deshalb nicht.
+ * IPv6 nach /64 zusammengefasst: ein Anschluss hat sonst Milliarden Adressen und damit ebenso viele Töpfe.
  */
 function clientIp(req: Request): string {
-  return req.headers.get("cf-connecting-ip")?.trim()
-    || req.headers.get("x-forwarded-for")?.split(",")[0].trim()
-    || "unknown";
+  const ip = req.headers.get("cf-connecting-ip")?.trim() || req.headers.get("x-real-ip")?.trim() || "unknown";
+  if (!ip.includes(":")) return ip;
+  const [kopf] = ip.split("::");
+  const teile = ip.includes("::")
+    ? [...kopf.split(":").filter(Boolean), "0", "0", "0", "0"].slice(0, 4)
+    : ip.split(":").slice(0, 4);
+  return `${teile.join(":")}::/64`;
+}
+
+/** Adresse nur als HMAC in den Topfnamen (die Tabelle rate_hits soll keine IPs enthalten). */
+async function ipKey(ip: string): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(SERVICE_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const buf = await crypto.subtle.sign("HMAC", key, enc.encode(`chat-ip:${ip}`));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+}
+
+/**
+ * Zählt in der Datenbank (public.rate_take, Migration 20261214160000) — atomar und gemeinsam für alle Isolates,
+ * vor dem Aufruf von Claude. null = Zählung nicht möglich (Funktion fehlt, Datenbank nicht erreichbar).
+ */
+async function rateTake(bucket: string, max: number, windowS: number): Promise<boolean | null> {
+  if (!SUPABASE_URL || !SERVICE_KEY) return null;
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/rate_take`, {
+      method: "POST",
+      headers: { apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ p_bucket: bucket, p_max: max, p_window_s: windowS }),
+    });
+    if (!res.ok) throw new Error(`http ${res.status}`);
+    return (await res.json()) === true;
+  } catch (err) {
+    console.error("rate_take", bucket.split(":")[1], err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+/** Körper lesen, höchstens max Bytes — auch ohne Content-Length (chunked) wird nie mehr gepuffert. */
+async function readBody(req: Request, max: number): Promise<string | null> {
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) { await reader.cancel().catch(() => {}); return null; }
+    parts.push(value);
+  }
+  const all = new Uint8Array(size);
+  let pos = 0;
+  for (const p of parts) { all.set(p, pos); pos += p.byteLength; }
+  return new TextDecoder().decode(all);
 }
 
 const buckets = new Map<string, number[]>();
@@ -123,14 +180,41 @@ async function dailyLimitReached(): Promise<boolean> {
   }
 }
 
-/** Anonymisiertes Protokoll (ohne IP) in public.chat_log; Fehler werden ignoriert. */
+/** Anonymisiertes Protokoll (ohne IP) in public.chat_log; Fehler stehen im Log, der Besucher merkt nichts. */
 async function logExchange(row: Record<string, unknown>): Promise<void> {
   if (!SUPABASE_URL || !SERVICE_KEY) return;
-  await fetch(`${SUPABASE_URL}/rest/v1/chat_log`, {
-    method: "POST",
-    headers: { apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}`, "Content-Type": "application/json", Prefer: "return=minimal" },
-    body: JSON.stringify(row),
-  }).catch(() => {});
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/chat_log`, {
+      method: "POST",
+      headers: { apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}`, "Content-Type": "application/json", Prefer: "return=minimal" },
+      body: JSON.stringify(row),
+    });
+    if (!res.ok) console.error("chat_log", res.status, (await res.text()).slice(0, 200));
+  } catch (err) {
+    console.error("chat_log", err instanceof Error ? err.message : err);
+  }
+}
+
+const PER_IP_DAY = Number(Deno.env.get("CHAT_PER_IP_DAILY") ?? 60);   // Antworten je Herkunft und Tag: niemand verbraucht allein den Tagesdeckel
+
+/**
+ * Kosten begrenzen, bevor Claude gerufen wird: je Herkunft (10 Minuten, Tag) und über alle Besucher je Tag.
+ * Gezählt wird atomar in der Datenbank — gleichzeitige Anfragen überholen sich nicht, und ein fehlgeschlagener
+ * chat_log-Eintrag ändert nichts. Ohne rate_take (Migration fehlt) gilt wie bisher die Zählung in chat_log.
+ */
+async function budgetExceeded(ip: string): Promise<boolean> {
+  const key = await ipKey(ip);
+  const steps: [string, number, number][] = [
+    [`chat:ip:${key}`, RATE_LIMIT, RATE_WINDOW_MS / 1000],
+    [`chat:ipday:${key}`, PER_IP_DAY, 86_400],
+    ["chat:day", DAILY_LIMIT, 86_400],
+  ];
+  for (const [bucket, max, windowS] of steps) {
+    const ok = await rateTake(bucket, max, windowS);
+    if (ok === false) return true;
+    if (ok === null) return await dailyLimitReached();
+  }
+  return false;
 }
 
 Deno.serve(async (req) => {
@@ -146,13 +230,14 @@ Deno.serve(async (req) => {
   // Browser schicken bei POST immer eine Herkunft; ohne sie kommt die Anfrage nicht von der Website
   if (!ALLOWED_ORIGINS.includes(origin)) return json({ error: "origin_not_allowed" }, 403, cors);
 
-  if (rateLimited(clientIp(req))) return json({ error: "rate_limited" }, 429, cors);
+  const ip = clientIp(req);
+  if (rateLimited(ip)) return json({ error: "rate_limited" }, 429, cors);
 
   let body: { lang?: string; messages?: unknown };
   if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY) return json({ error: "too_large" }, 413, cors);
   try {
-    const raw = await req.text();
-    if (raw.length > MAX_BODY) return json({ error: "too_large" }, 413, cors);
+    const raw = await readBody(req, MAX_BODY);
+    if (raw === null) return json({ error: "too_large" }, 413, cors);
     body = JSON.parse(raw);
     if (!body || typeof body !== "object") throw new Error("kein Objekt");
   } catch { return json({ error: "invalid_json" }, 400, cors); }
@@ -160,7 +245,7 @@ Deno.serve(async (req) => {
   const messages = sanitize(body.messages);
   if (!messages) return json({ error: "invalid_messages" }, 400, cors);
 
-  if (await dailyLimitReached()) return json({ error: "rate_limited" }, 429, cors);
+  if (await budgetExceeded(ip)) return json({ error: "rate_limited" }, 429, cors);
 
   let base: string;
   try { base = await loadKnowledge(); } catch (err) {
@@ -220,7 +305,7 @@ Deno.serve(async (req) => {
         send({ type: "error", message: "upstream" });
       } finally {
         // Auch abgebrochene Antworten zählen für den Tagesdeckel (sie kosten ebenfalls)
-        await logExchange({ lang, question: messages[messages.length - 1].content, answer, ...usage });
+        await logExchange({ lang, question: messages[messages.length - 1].content, answer: clean(answer), ...usage });
         if (!closed) ctrl.close();
       }
     },

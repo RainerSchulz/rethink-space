@@ -66,17 +66,68 @@ const MAX_MESSAGE = 5000;
 const MAX_AREA = 120;                    // Geschäftsbereich (optional), gepflegt im CMS (Liste contact.areas)
 const RATE_LIMIT = 5;                    // Anfragen …
 const RATE_WINDOW_MS = 10 * 60 * 1000;   // … je 10 Minuten und Herkunft
+const DAY_PER_IP = 20;                   // Anfragen je Herkunft und Tag
+const DAY_TOTAL = 200;                   // gespeicherte Anfragen je Tag über alle Besucher
+const MAILS_PER_HOUR = 30;               // Benachrichtigungen je Stunde — das Postfach bleibt auch bei einer Flut lesbar
 
 /**
- * Adresse des Besuchers für die Ratenbegrenzung. cf-connecting-ip setzt Cloudflare selbst; eine vom Absender
- * mitgeschickte wird abgewiesen. x-forwarded-for kann jeder frei erfinden und damit die Begrenzung umgehen —
- * deshalb nur als Rückfall.
+ * Adresse des Besuchers für die Ratenbegrenzung. cf-connecting-ip und x-real-ip setzen Cloudflare bzw. das
+ * Supabase-Gateway selbst (Logs 14.12.2026); x-forwarded-for kann jeder frei erfinden und zählt deshalb nicht.
+ * IPv6 nach /64 zusammengefasst: ein Anschluss hat sonst Milliarden Adressen und damit ebenso viele Töpfe.
  */
 function clientIp(req: Request): string {
-  return req.headers.get("cf-connecting-ip")?.trim()
-    || req.headers.get("x-forwarded-for")?.split(",")[0].trim()
-    || "unknown";
+  const ip = req.headers.get("cf-connecting-ip")?.trim() || req.headers.get("x-real-ip")?.trim() || "unknown";
+  if (!ip.includes(":")) return ip;
+  const [kopf] = ip.split("::");
+  const teile = ip.includes("::")
+    ? [...kopf.split(":").filter(Boolean), "0", "0", "0", "0"].slice(0, 4)
+    : ip.split(":").slice(0, 4);
+  return `${teile.join(":")}::/64`;
 }
+
+/**
+ * Zählt in der Datenbank (public.rate_take, Migration 20261214160000) — gemeinsam für alle Isolates.
+ * Fehlt die Funktion oder ist die Datenbank nicht erreichbar, gilt null: dann zählt nur der Speicher.
+ */
+async function rateTake(bucket: string, max: number, windowS: number): Promise<boolean | null> {
+  if (!SUPABASE_URL || !SERVICE_KEY) return null;
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/rate_take`, {
+      method: "POST",
+      headers: { apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ p_bucket: bucket, p_max: max, p_window_s: windowS }),
+    });
+    if (!res.ok) throw new Error(`http ${res.status}`);
+    return (await res.json()) === true;
+  } catch (err) {
+    console.error("rate_take", bucket.split(":")[1], err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+/** Körper lesen, höchstens max Bytes — auch ohne Content-Length (chunked) wird nie mehr gepuffert. */
+async function readBody(req: Request, max: number): Promise<string | null> {
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const teile: Uint8Array[] = [];
+  let laenge = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    laenge += value.byteLength;
+    if (laenge > max) { await reader.cancel().catch(() => {}); return null; }
+    teile.push(value);
+  }
+  const alles = new Uint8Array(laenge);
+  let pos = 0;
+  for (const t of teile) { alles.set(t, pos); pos += t.byteLength; }
+  return new TextDecoder().decode(alles);
+}
+
+// Steuerzeichen außer Zeilenumbruch/Tab und halbe Emoji-Paare: Postgres lehnt \u0000 ab, der Rest stört nur
+// deno-lint-ignore no-control-regex
+const clean = (s: string) => s.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+  .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
 
 const buckets = new Map<string, number[]>();
 function rateLimited(kennung: string): boolean {
@@ -163,8 +214,8 @@ Deno.serve(async (req) => {
   let body: Record<string, unknown>;
   if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY) return json({ error: "too_large" }, 413, cors);
   try {
-    const raw = await req.text();
-    if (raw.length > MAX_BODY) return json({ error: "too_large" }, 413, cors);
+    const raw = await readBody(req, MAX_BODY);
+    if (raw === null) return json({ error: "too_large" }, 413, cors);
     body = JSON.parse(raw);
     if (!body || typeof body !== "object") throw new Error("kein Objekt");
   } catch { return json({ error: "invalid_json" }, 400, cors); }
@@ -176,21 +227,31 @@ Deno.serve(async (req) => {
   }
 
   // deno-lint-ignore no-control-regex
-  const name = String(body.name ?? "").replace(/[\u0000-\u001F\u007F]+/g, " ").trim().slice(0, MAX_NAME);
+  const name = clean(String(body.name ?? "")).replace(/[\u0000-\u001F\u007F]+/g, " ").trim().slice(0, MAX_NAME);
   const email = String(body.email ?? "").trim().slice(0, MAX_EMAIL);
-  const message = String(body.message ?? "").trim().slice(0, MAX_MESSAGE);
+  const message = clean(String(body.message ?? "")).trim().slice(0, MAX_MESSAGE);
   // deno-lint-ignore no-control-regex
-  const area = String(body.area ?? "").replace(/[\u0000-\u001F\u007F]+/g, " ").trim().slice(0, MAX_AREA);
+  const area = clean(String(body.area ?? "")).replace(/[\u0000-\u001F\u007F]+/g, " ").trim().slice(0, MAX_AREA);
 
   if (!name || !email || !message) return json({ error: "fields_missing" }, 400, cors);
   if (!istEmail(email)) return json({ error: "email_invalid" }, 400, cors);
+
+  // Gemeinsame Zählung über alle Isolates: je Herkunft (10 Minuten, Tag) und insgesamt je Tag
+  const ipHash = await hash(ip);
+  for (const [topf, max, fenster] of [
+    [`contact:ip:${ipHash}`, RATE_LIMIT, RATE_WINDOW_MS / 1000],
+    [`contact:ipday:${ipHash}`, DAY_PER_IP, 86_400],
+    ["contact:day", DAY_TOTAL, 86_400],
+  ] as const) {
+    if (await rateTake(topf, max, fenster) === false) return json({ error: "rate_limited" }, 429, cors);
+  }
 
   const zeile: Record<string, unknown> = {
     name,
     email,
     message,
     ...(area ? { area } : {}),
-    ip_hash: await hash(ip),
+    ip_hash: ipHash,
     user_agent: (req.headers.get("user-agent") ?? "").slice(0, 300),
   };
 
@@ -220,7 +281,8 @@ Deno.serve(async (req) => {
   // fehl, ist die Anfrage trotzdem sicher gespeichert — der Besucher soll
   // deshalb keinen Fehler sehen.
   let benachrichtigt = false;
-  if (SMTP_READY) {
+  // Höchstens MAILS_PER_HOUR Benachrichtigungen; darüber steht die Anfrage nur in der Tabelle (im CMS lesbar)
+  if (SMTP_READY && await rateTake("contact:mail", MAILS_PER_HOUR, 3600) !== false) {
     try {
       await (await smtpTransport()).sendMail({
         from: `RETHINK SPACE <${CONTACT_FROM}>`,
