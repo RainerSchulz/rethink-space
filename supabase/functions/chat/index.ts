@@ -4,7 +4,7 @@
 // Claude mit gecachtem Systemprompt auf und streamt die Antwort als
 // Server-Sent Events an das Widget (src/site/modules/chat.js).
 // Deploy: supabase functions deploy chat --no-verify-jwt   (siehe supabase/README.md)
-import Anthropic from "npm:@anthropic-ai/sdk";
+import Anthropic from "npm:@anthropic-ai/sdk@1.20.0"; // feste Version: kein ungeprüftes Update beim Deploy
 
 const MODEL = Deno.env.get("CHAT_MODEL") ?? "claude-opus-5-5";
 const FALLBACK_MODEL = Deno.env.get("CHAT_FALLBACK_MODEL") ?? "claude-opus-4-8";
@@ -14,6 +14,8 @@ const ALLOWED_ORIGINS = (Deno.env.get("CHAT_ALLOWED_ORIGINS") ??
   .split(",").map((s) => s.trim()).filter(Boolean);
 const RATE_LIMIT = Number(Deno.env.get("CHAT_RATE_LIMIT") ?? 20);      // Anfragen …
 const RATE_WINDOW_MS = 10 * 60 * 1000;                                   // … je 10 Minuten und IP
+const DAILY_LIMIT = Number(Deno.env.get("CHAT_DAILY_LIMIT") ?? 500);    // Antworten in 24 h über alle Besucher (Kostendeckel)
+const MAX_BODY = 64_000;                                                 // Zeichen im Anfragekörper
 const MAX_MESSAGES = 16;
 const MAX_CHARS = 1500;
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
@@ -75,9 +77,22 @@ function sanitize(input: unknown): Msg[] | null {
   return out;
 }
 
+/**
+ * Adresse des Besuchers für die Ratenbegrenzung. cf-connecting-ip setzt Cloudflare selbst; eine vom Absender
+ * mitgeschickte wird abgewiesen. x-forwarded-for kann jeder frei erfinden und damit die Begrenzung umgehen —
+ * deshalb nur als Rückfall.
+ */
+function clientIp(req: Request): string {
+  return req.headers.get("cf-connecting-ip")?.trim()
+    || req.headers.get("x-forwarded-for")?.split(",")[0].trim()
+    || "unknown";
+}
+
 const buckets = new Map<string, number[]>();
 function rateLimited(ip: string): boolean {
   const now = Date.now();
+  // Abgelaufene Einträge entfernen, sonst wächst die Liste mit jeder neuen Adresse
+  if (buckets.size > 5000) for (const [k, v] of buckets) if (now - v[v.length - 1] >= RATE_WINDOW_MS) buckets.delete(k);
   const hits = (buckets.get(ip) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
   if (hits.length >= RATE_LIMIT) return true;
   hits.push(now);
@@ -87,6 +102,25 @@ function rateLimited(ip: string): boolean {
 
 function json(body: unknown, status: number, headers: Record<string, string>): Response {
   return new Response(JSON.stringify(body), { status, headers: { ...headers, "Content-Type": "application/json" } });
+}
+
+/**
+ * Kostendeckel über alle Besucher und Isolates: die Begrenzung je Adresse lebt nur im Speicher und hilft nicht
+ * gegen viele Adressen. Gezählt wird in chat_log. Ist die Zählung nicht möglich, bleibt der Chat erreichbar.
+ */
+async function dailyLimitReached(): Promise<boolean> {
+  const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/chat_log?select=id&created_at=gte.${since}`, {
+      method: "HEAD",
+      headers: { apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}`, Prefer: "count=exact" },
+    });
+    if (!res.ok) throw new Error(`http ${res.status}`);
+    return Number(res.headers.get("content-range")?.split("/")[1] ?? 0) >= DAILY_LIMIT;
+  } catch (err) {
+    console.error("daily limit", err instanceof Error ? err.message : err);
+    return false;
+  }
 }
 
 /** Anonymisiertes Protokoll (ohne IP) in public.chat_log; Fehler werden ignoriert. */
@@ -109,16 +143,24 @@ Deno.serve(async (req) => {
   };
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
   if (req.method !== "POST") return json({ error: "method_not_allowed" }, 405, cors);
-  if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "origin_not_allowed" }, 403, cors);
+  // Browser schicken bei POST immer eine Herkunft; ohne sie kommt die Anfrage nicht von der Website
+  if (!ALLOWED_ORIGINS.includes(origin)) return json({ error: "origin_not_allowed" }, 403, cors);
 
-  const ip = req.headers.get("x-forwarded-for")?.split(",")[0].trim() || "unknown";
-  if (rateLimited(ip)) return json({ error: "rate_limited" }, 429, cors);
+  if (rateLimited(clientIp(req))) return json({ error: "rate_limited" }, 429, cors);
 
   let body: { lang?: string; messages?: unknown };
-  try { body = await req.json(); } catch { return json({ error: "invalid_json" }, 400, cors); }
+  if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY) return json({ error: "too_large" }, 413, cors);
+  try {
+    const raw = await req.text();
+    if (raw.length > MAX_BODY) return json({ error: "too_large" }, 413, cors);
+    body = JSON.parse(raw);
+    if (!body || typeof body !== "object") throw new Error("kein Objekt");
+  } catch { return json({ error: "invalid_json" }, 400, cors); }
   const lang = body.lang === "de" ? "de" : "en";
   const messages = sanitize(body.messages);
   if (!messages) return json({ error: "invalid_messages" }, 400, cors);
+
+  if (await dailyLimitReached()) return json({ error: "rate_limited" }, 429, cors);
 
   let base: string;
   try { base = await loadKnowledge(); } catch (err) {
@@ -144,9 +186,13 @@ Deno.serve(async (req) => {
 
   const enc = new TextEncoder();
   let answer = "";
+  let closed = false;
+  let usage: Record<string, unknown> = {};
   const out = new ReadableStream({
     async start(ctrl) {
-      const send = (ev: Record<string, unknown>) => ctrl.enqueue(enc.encode(`data: ${JSON.stringify(ev)}\n\n`));
+      const send = (ev: Record<string, unknown>) => {
+        if (!closed) ctrl.enqueue(enc.encode(`data: ${JSON.stringify(ev)}\n\n`));
+      };
       try {
         for await (const ev of stream) {
           if (ev.type === "content_block_delta" && ev.delta.type === "text_delta") {
@@ -163,21 +209,25 @@ Deno.serve(async (req) => {
           send({ type: "text", text: note });
         }
         send({ type: "done" });
-        await logExchange({
-          lang,
-          question: messages[messages.length - 1].content,
-          answer,
+        usage = {
           model: final.model,
           input_tokens: final.usage.input_tokens,
           output_tokens: final.usage.output_tokens,
           cache_read_tokens: final.usage.cache_read_input_tokens ?? 0,
-        });
+        };
       } catch (err) {
         console.error("chat upstream error", err instanceof Error ? err.message : err);
         send({ type: "error", message: "upstream" });
       } finally {
-        ctrl.close();
+        // Auch abgebrochene Antworten zählen für den Tagesdeckel (sie kosten ebenfalls)
+        await logExchange({ lang, question: messages[messages.length - 1].content, answer, ...usage });
+        if (!closed) ctrl.close();
       }
+    },
+    // Besucher hat die Verbindung getrennt: Anfrage an Claude abbrechen statt weiterzubezahlen
+    cancel() {
+      closed = true;
+      stream.abort();
     },
   });
 

@@ -92,7 +92,7 @@ test.describe('Feature: Seitenwechsel ohne Neuladen', () => {
   });
 
   test('Formular funktioniert auch nach einem Seitenwechsel', async ({ page, isMobile }) => {
-    const ENDPOINT = 'https://test.supabase.co/functions/v1/contact';
+    const ENDPOINT = 'https://bdkvdufrdkxezutktzlt.supabase.co/functions/v1/contact';
     await page.addInitScript((u) => { window.RETHINK_CONTACT_ENDPOINT = u; window.RETHINK_AREAS_ENDPOINT = u; }, ENDPOINT);
     const gesendet = [];
     await page.route(ENDPOINT, async (route) => {
@@ -141,7 +141,7 @@ test.describe('Feature: Seitenwechsel ohne Neuladen', () => {
   });
 
   test('Bricht das Senden ab, verweist das Formular auf die E-Mail-Adresse', async ({ page }) => {
-    const ENDPOINT = 'https://test.supabase.co/functions/v1/contact';
+    const ENDPOINT = 'https://bdkvdufrdkxezutktzlt.supabase.co/functions/v1/contact';
     await page.addInitScript((u) => { window.RETHINK_CONTACT_ENDPOINT = u; }, ENDPOINT);
     await page.route(ENDPOINT, (route) => route.abort());
 
@@ -237,7 +237,7 @@ test.describe('Feature: Bänder klappen auf, statt zu verlinken', () => {
 });
 
 test.describe('Feature: Chat-Widget „Frag RETHINK SPACE“', () => {
-  const ENDPOINT = 'https://test.supabase.co/functions/v1/chat';
+  const ENDPOINT = 'https://bdkvdufrdkxezutktzlt.supabase.co/functions/v1/chat';
   const SSE = 'data: {"type":"text","text":"ISRU means using local resources. "}\n\n'
     + 'data: {"type":"text","text":"See /pages/lunar-habitato/"}\n\ndata: {"type":"done"}\n\n';
 

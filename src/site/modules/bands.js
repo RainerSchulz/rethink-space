@@ -35,7 +35,8 @@ export function collapseAll(root = document) {
  * @returns {boolean} ob ein Bereich aufgeklappt wurde
  */
 export function openFromHash(hash = location.hash) {
-  const id = decodeURIComponent(String(hash ?? '').replace(/^#/, ''));
+  // Ohne decodeURIComponent: gültige Kennungen sind reines ASCII, und „#%“ würfe einen Fehler, der den Start aller Module abbricht
+  const id = String(hash ?? '').replace(/^#/, '');
   if (!/^band-[a-z0-9-]+$/.test(id)) return false;
   const btn = document.querySelector(`.band-toggle[aria-controls="${id}"]`);
   if (!btn) return false;

@@ -103,6 +103,12 @@ if (!Array.isArray(content.pages)) {
 }
 
 const notes = [];
+// Seitenkürzel werden zu Dateipfaden — nur einfache Namen, sonst führte „../“ aus pages/ heraus
+content.pages = content.pages.filter((p) => {
+  const ok = /^[a-z0-9-]+$/.test(p?.slug ?? '');
+  if (!ok) notes.push(`Seite „${p?.slug}“ hat kein gültiges Kürzel — übersprungen`);
+  return ok;
+});
 let dictChanges = 0;
 let htmlChanges = 0;
 let imageChanges = 0;

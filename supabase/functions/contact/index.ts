@@ -15,7 +15,7 @@
 // Secrets: optional SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, CONTACT_TO, CONTACT_FROM
 // (Absender = CONTACT_FROM oder SMTP_USER; der Server nimmt nur das eigene Postfach als Absender)
 
-import nodemailer from "npm:nodemailer@6.9.16";
+import nodemailer from "npm:nodemailer@10.6.7";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
@@ -67,9 +67,22 @@ const MAX_AREA = 120;                    // Geschäftsbereich (optional), gepfle
 const RATE_LIMIT = 5;                    // Anfragen …
 const RATE_WINDOW_MS = 10 * 60 * 1000;   // … je 10 Minuten und Herkunft
 
+/**
+ * Adresse des Besuchers für die Ratenbegrenzung. cf-connecting-ip setzt Cloudflare selbst; eine vom Absender
+ * mitgeschickte wird abgewiesen. x-forwarded-for kann jeder frei erfinden und damit die Begrenzung umgehen —
+ * deshalb nur als Rückfall.
+ */
+function clientIp(req: Request): string {
+  return req.headers.get("cf-connecting-ip")?.trim()
+    || req.headers.get("x-forwarded-for")?.split(",")[0].trim()
+    || "unknown";
+}
+
 const buckets = new Map<string, number[]>();
 function rateLimited(kennung: string): boolean {
   const jetzt = Date.now();
+  // Abgelaufene Einträge entfernen, sonst wächst die Liste mit jeder neuen Adresse
+  if (buckets.size > 5000) for (const [k, v] of buckets) if (jetzt - v[v.length - 1] >= RATE_WINDOW_MS) buckets.delete(k);
   const treffer = (buckets.get(kennung) ?? []).filter((t) => jetzt - t < RATE_WINDOW_MS);
   if (treffer.length >= RATE_LIMIT) return true;
   treffer.push(jetzt);
@@ -77,9 +90,14 @@ function rateLimited(kennung: string): boolean {
   return false;
 }
 
-/** IP nur gehasht ablegen — fuer Missbrauchsabwehr reicht der Hash. */
+/**
+ * IP nur gehasht ablegen — fuer Missbrauchsabwehr reicht der Hash. Mit geheimem Schluessel (HMAC): ein einfacher
+ * SHA-256 laesst sich bei nur 4 Milliarden IPv4-Adressen durch Ausprobieren zurueckrechnen.
+ */
 async function hash(wert: string): Promise<string> {
-  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(wert));
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(SERVICE_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const buf = await crypto.subtle.sign("HMAC", key, enc.encode(`contact-ip:${wert}`));
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
 }
 
@@ -121,7 +139,9 @@ async function areas(cors: Record<string, string>): Promise<Response> {
   }
 }
 
-const istEmail = (s: string) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(s);
+// Ohne , ; < > ( ) [ ] : " und Backslash: sonst wuerden aus einer Angabe mehrere Adressen im Reply-To
+const istEmail = (s: string) => /^[^\s@,;:<>()[\]"\\]+@[^\s@,;:<>()[\]"\\]+\.[^\s@,;:<>()[\]"\\]{2,}$/.test(s);
+const MAX_BODY = 32_000;                 // Zeichen im Anfragekoerper
 
 Deno.serve(async (req) => {
   const origin = req.headers.get("origin") ?? "";
@@ -134,13 +154,20 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
   if (req.method === "GET") return areas(cors);
   if (req.method !== "POST") return json({ error: "method_not_allowed" }, 405, cors);
-  if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: "origin_not_allowed" }, 403, cors);
+  // Browser schicken bei POST immer eine Herkunft; ohne sie kommt die Anfrage nicht von der Website
+  if (!ALLOWED_ORIGINS.includes(origin)) return json({ error: "origin_not_allowed" }, 403, cors);
 
-  const ip = req.headers.get("x-forwarded-for")?.split(",")[0].trim() || "unbekannt";
+  const ip = clientIp(req);
   if (rateLimited(ip)) return json({ error: "rate_limited" }, 429, cors);
 
   let body: Record<string, unknown>;
-  try { body = await req.json(); } catch { return json({ error: "invalid_json" }, 400, cors); }
+  if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY) return json({ error: "too_large" }, 413, cors);
+  try {
+    const raw = await req.text();
+    if (raw.length > MAX_BODY) return json({ error: "too_large" }, 413, cors);
+    body = JSON.parse(raw);
+    if (!body || typeof body !== "object") throw new Error("kein Objekt");
+  } catch { return json({ error: "invalid_json" }, 400, cors); }
 
   // Honigtopf: ein Feld, das kein Mensch sieht und nur Maschinen ausfuellen.
   // Wir antworten mit Erfolg, damit der Absender nicht lernt, woran es lag.
@@ -148,7 +175,8 @@ Deno.serve(async (req) => {
     return json({ ok: true }, 202, cors);
   }
 
-  const name = String(body.name ?? "").trim().slice(0, MAX_NAME);
+  // deno-lint-ignore no-control-regex
+  const name = String(body.name ?? "").replace(/[\u0000-\u001F\u007F]+/g, " ").trim().slice(0, MAX_NAME);
   const email = String(body.email ?? "").trim().slice(0, MAX_EMAIL);
   const message = String(body.message ?? "").trim().slice(0, MAX_MESSAGE);
   // deno-lint-ignore no-control-regex

@@ -5,6 +5,7 @@
 
 import { isRichKey, isInlineRichKey, renderRichHtml } from '../../src/site/i18n/rich-text.js';
 import { mediaClass } from './bands.mjs';
+import { isOwnImage } from './cms-images.mjs';
 
 const rx = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 export const escapeHtml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -135,7 +136,7 @@ export function setImages(html, images) {
     if (!img) continue;
     let next = tag;
     const to = img.src;
-    if (to && to !== from && to.startsWith('/Bilder/')) {
+    if (to && to !== from && isOwnImage(to)) {
       next = next.replace(`"${from}"`, () => `"${to}"`);
       moved.push([from, to]);
     }

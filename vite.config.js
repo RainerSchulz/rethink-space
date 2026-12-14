@@ -27,7 +27,7 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
-    sourcemap: true,
+    sourcemap: false, // sonst läge der kommentierte Quelltext des privaten Repos öffentlich unter /assets/*.map,
     rollupOptions: {
       // Multi-Page: jede Seite ist ein eigener Entry-Point (vite.pages.js)
       input: selectPages(root),

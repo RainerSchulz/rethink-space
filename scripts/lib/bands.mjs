@@ -89,7 +89,7 @@ export function parseBands(region) {
 /** Kachel ohne Bild: dunkle Fläche in gleicher Höhe (site.css .band--plain). */
 const PLAIN = 'band--plain';
 /** Alt-Text aus dem CMS (cms_bands.image_alt): erscheint nur, wenn das Bild nicht lädt; Screenreader und Suche lesen ihn. */
-const bandImg = (src, cls, alt = '') => `<img class="${cls}" src="${escapeHtml(src)}" alt="${escapeAttr(alt ?? '')}" loading="lazy">`;
+const bandImg = (src, cls, alt = '') => `<img class="${cls}" src="${escapeAttr(src)}" alt="${escapeAttr(alt ?? '')}" loading="lazy">`;
 const unescapeAttr = (s) => s.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 
 /** Neue Kachel aus der Vorlage (derselbe Aufbau wie die bestehenden); ohne Bild mit Klasse band--plain. */
