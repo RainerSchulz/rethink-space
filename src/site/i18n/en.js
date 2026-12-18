@@ -35,7 +35,7 @@ export const EN = {
   // ── Home ──────────────────────────────────────────────────────────
   'home.meta.title':       'RETHINK SPACE – New Space Economy for Lunar Infrastructure',
   'home.meta.description': 'New Space Economy for Lunar Infrastructure: design, technology and deployment for lasting presence on the Moon.',
-  'home.hero.lead1':       'New Space Economy for \nLunar Infrastructure\n\nWE BUILD BRIDGES.\nWE CONNECT INDUSTRIES.\nWE SCALE PLATFORMS. ',
+  'home.hero.lead1':       'New Space Economy for \nLunar Infrastructure\n\nWE BUILD BRIDGES.\n\nWE CONNECT INDUSTRIES.\n\nWE SCALE PLATFORMS. ',
   'home.panel.subtitle.text': '',
   'home.hero.subtitle.size': 'm',
 
